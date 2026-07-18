@@ -626,33 +626,54 @@ class AudioVisualizer:
                     # Interpolate to full width for smooth horizontal line
                     if len(base_points) > 1:
                         points = []
+                        # Optimize: use binary search for interpolation segment lookup
+                        # Pre-extract x coordinates for faster access
+                        base_xs = [p[0] for p in base_points]
+                        
                         for x_idx in range(width):
                             x_target = x_idx + instance_offset_x
                             x_target = max(0, min(width - 1, x_target))
                             
-                            # Find surrounding base points
+                            # Find surrounding base points using binary search for efficiency
                             if x_target <= base_points[0][0]:
                                 y = base_points[0][1]
                             elif x_target >= base_points[-1][0]:
                                 y = base_points[-1][1]
                             else:
-                                # Linear interpolation between base points
-                                for i in range(len(base_points) - 1):
-                                    x1 = base_points[i][0]
-                                    y1 = base_points[i][1]
-                                    x2 = base_points[i + 1][0]
-                                    y2 = base_points[i + 1][1]
+                                # Binary search for the right segment (optimized)
+                                left, right = 0, len(base_points) - 2
+                                segment_idx = None
+                                
+                                # Quick early exit: check if x_target matches a base point exactly
+                                if x_target in base_xs:
+                                    y = base_points[base_xs.index(x_target)][1]
+                                else:
+                                    # Binary search for segment containing x_target
+                                    while left <= right:
+                                        mid = (left + right) // 2
+                                        x1 = base_points[mid][0]
+                                        x2 = base_points[mid + 1][0]
+                                        
+                                        if x1 <= x_target <= x2:
+                                            segment_idx = mid
+                                            break
+                                        elif x_target < x1:
+                                            right = mid - 1
+                                        else:  # x_target > x2
+                                            left = mid + 1
                                     
-                                    if x1 <= x_target <= x2:
+                                    if segment_idx is not None:
                                         # Interpolate
+                                        x1, y1 = base_points[segment_idx]
+                                        x2, y2 = base_points[segment_idx + 1]
                                         if x2 != x1:
                                             t = (x_target - x1) / (x2 - x1)
                                             y = int(y1 + (y2 - y1) * t)
                                         else:
                                             y = y1
-                                        break
-                                else:
-                                    y = base_points[-1][1]
+                                    else:
+                                        # Fallback to last point if search fails
+                                        y = base_points[-1][1]
                             
                             points.append((x_target, y))
                     else:
@@ -1815,10 +1836,47 @@ class AudioVisualizer:
         finally:
             # GUARANTEED cleanup - ensure all handles are closed even if exception occurs
             try:
+                # Wait for stderr thread to finish reading (with timeout)
+                if 'ffmpeg_stderr_done' in locals():
+                    try:
+                        if not ffmpeg_stderr_done.is_set():
+                            ffmpeg_stderr_done.wait(timeout=1.0)
+                    except Exception:
+                        pass  # Ignore timeout errors
+                
+                # Close stderr handle to unblock thread if it's still waiting
+                if 'process' in locals() and process and hasattr(process, 'stderr'):
+                    try:
+                        if process.stderr and not process.stderr.closed:
+                            process.stderr.close()
+                    except Exception:
+                        pass
+                
+                # Wait briefly for threads to finish before cleanup
+                if 'stderr_thread' in locals():
+                    try:
+                        if stderr_thread.is_alive():
+                            stderr_thread.join(timeout=0.5)
+                    except Exception:
+                        pass
+                
+                if 'gen_thread' in locals():
+                    try:
+                        if gen_thread.is_alive():
+                            gen_thread.join(timeout=0.5)
+                    except Exception:
+                        pass
+                
                 if 'process' in locals():
                     self._cleanup_ffmpeg_process(process)
+                
+                if 'monitor' in locals():
+                    try:
+                        monitor.stop()
+                    except Exception:
+                        pass
             except Exception:
-                pass
+                pass  # Don't let cleanup errors propagate
         
         return output_path
 
